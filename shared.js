@@ -91,6 +91,21 @@
     return [...groups.values()].sort((a, b) => b.capturedAt - a.capturedAt);
   }
 
+  // Stable per-video identity shared by X posters, MP4 variants and HLS URLs, e.g.
+  // pbs.twimg.com/amplify_video_thumb/<id>/img/a.jpg ↔ video.twimg.com/amplify_video/<id>/vid/.../b.mp4
+  function xMediaId(url) {
+    return String(url || "").match(/\/(?:amplify_video|ext_tw_video|tweet_video)(?:_thumb)?\/([^/.?#]+)/i)?.[1] || "";
+  }
+
+  function xStatusId(url) {
+    return String(url || "").match(/\/status(?:es)?\/(\d+)/i)?.[1] || "";
+  }
+
+  // X API calls: legacy x.com/i/api/... and, since late 2026, api.x.com/graphql/...
+  function isXApiUrl(url) {
+    return /\/i\/api\/(?:graphql|2\/timeline)\/|\/\/api\.(?:x|twitter)\.com\/(?:graphql|1\.1|2)\//i.test(String(url || ""));
+  }
+
   function extractXMediaRecords(payload) {
     const records = new Map();
     const visited = new WeakSet();
@@ -112,6 +127,8 @@
             mediaKey: String(key),
             url: progressive.url,
             poster: value.media_url_https || value.media_url || "",
+            statusId: xStatusId(value.expanded_url),
+            position: Number(String(value.expanded_url || "").match(/\/(?:video|photo)\/(\d+)/i)?.[1]) || 0,
             duration: Math.round(Number(value.video_info.duration_millis) || 0) / 1000,
             width: Number(size.width) || 0,
             height: Number(size.height) || 0
@@ -126,6 +143,63 @@
     return [...records.values()];
   }
 
+  // Index of the "}" closing the JSON object that opens at `start`, or -1.
+  function matchingBrace(text, start, limit) {
+    let depth = 0;
+    let inString = false;
+    for (let index = start; index < text.length && index < limit; index += 1) {
+      const char = text[index];
+      if (inString) {
+        if (char === "\\") index += 1;
+        else if (char === '"') inString = false;
+      } else if (char === '"') {
+        inString = true;
+      } else if (char === "{") {
+        depth += 1;
+      } else if (char === "}") {
+        depth -= 1;
+        if (depth === 0) return index;
+      }
+    }
+    return -1;
+  }
+
+  // X now server-renders pages (TanStack Start). On a direct page load the post
+  // data arrives inside <script data-tsr-stream-part> tags as escaped JSON, never
+  // through fetch/XHR, and those scripts delete themselves after hydration.
+  // Pull every media object holding "video_info" out of that HTML.
+  function extractXMediaRecordsFromHtml(html) {
+    const source = String(html || "");
+    const decoded = source
+      .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+      .replace(/\\(["\\/])/g, "$1");
+    const records = new Map();
+
+    for (const text of [decoded, source]) {
+      const marker = '"video_info":';
+      for (let position = text.indexOf(marker); position >= 0; position = text.indexOf(marker, position + marker.length)) {
+        // Walk outward through enclosing "{" until one parses as the media object.
+        let open = position;
+        for (let attempt = 0; attempt < 40; attempt += 1) {
+          open = text.lastIndexOf("{", open - 1);
+          if (open < 0 || position - open > 20000) break;
+          const close = matchingBrace(text, open, position + 200000);
+          if (close < position) continue;
+          try {
+            const media = JSON.parse(text.slice(open, close + 1));
+            if (!media?.video_info) continue;
+            for (const record of extractXMediaRecords(media)) records.set(record.mediaKey, record);
+            break;
+          } catch {
+            // Not a JSON object boundary; keep walking outward.
+          }
+        }
+      }
+      if (records.size) break;
+    }
+    return [...records.values()];
+  }
+
   const api = Object.freeze({
     dateStamp,
     sanitizeSegment,
@@ -136,7 +210,11 @@
     variantKey,
     isDownloadableMediaUrl,
     bestCapturedVariants,
-    extractXMediaRecords
+    xMediaId,
+    xStatusId,
+    extractXMediaRecords,
+    extractXMediaRecordsFromHtml,
+    isXApiUrl
   });
 
   root.GlassGrabUtils = api;

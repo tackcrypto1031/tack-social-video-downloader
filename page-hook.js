@@ -20,7 +20,7 @@
   }
 
   function inspectResponse(response, url) {
-    if (!/\/i\/api\/(?:graphql|2\/timeline)\//i.test(String(url || response?.url || ""))) return;
+    if (!utils.isXApiUrl(url || response?.url)) return;
     response.clone().json().then(publish).catch(() => {});
   }
 
@@ -28,7 +28,7 @@
   if (typeof nativeFetch === "function") {
     const wrappedFetch = async function fetch(...args) {
       const response = await nativeFetch.apply(this, args);
-      inspectResponse(response, typeof args[0] === "string" ? args[0] : args[0]?.url);
+      inspectResponse(response, typeof args[0] === "string" ? args[0] : (args[0]?.url || args[0]?.href));
       return response;
     };
     Object.defineProperty(wrappedFetch, "toString", { value: () => nativeFetch.toString() });
@@ -42,7 +42,7 @@
     return nativeOpen.call(this, method, url, ...rest);
   };
   XMLHttpRequest.prototype.send = function(...args) {
-    if (/\/i\/api\/(?:graphql|2\/timeline)\//i.test(this.__glassGrabUrl || "")) {
+    if (utils.isXApiUrl(this.__glassGrabUrl)) {
       this.addEventListener("load", () => {
         try {
           if (this.responseType === "json") publish(this.response);

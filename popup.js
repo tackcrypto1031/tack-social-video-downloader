@@ -66,7 +66,16 @@ function mergeVideos(visible, captured) {
     const direct = [...item.sources]
       .filter(utils.isDownloadableMediaUrl)
       .sort((a, b) => utils.resolutionScore(b) - utils.resolutionScore(a))[0];
-    const network = networkItems.find((candidate) => !usedUrls.has(candidate.url));
+    // Only reuse a captured network URL when it is provably the same media.
+    // X captures carry a media ID; picking "the most recent unused capture"
+    // otherwise hands every card whatever video played last.
+    const itemIds = new Set([item.poster, ...item.sources].map(utils.xMediaId).filter(Boolean));
+    const network = networkItems.find((candidate) => {
+      if (usedUrls.has(candidate.url)) return false;
+      const candidateId = utils.xMediaId(candidate.url);
+      if (itemIds.size) return itemIds.has(candidateId);
+      return !candidateId;
+    });
     const url = direct || network?.url || "";
     if (!url) continue;
     usedUrls.add(url);
