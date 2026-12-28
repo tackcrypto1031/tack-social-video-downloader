@@ -42,7 +42,11 @@
         "https://x.com/*",
         "https://www.x.com/*",
         "https://twitter.com/*",
-        "https://www.twitter.com/*"
+        "https://www.twitter.com/*",
+        "https://www.threads.net/*",
+        "https://threads.net/*",
+        "https://www.threads.com/*",
+        "https://threads.com/*"
       ],
       "js": ["shared.js", "page-hook.js"],
       "run_at": "document_start",

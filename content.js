@@ -52,7 +52,9 @@
 
   function findPostUrl(video) {
     const container = video.closest("article") || video.closest('[data-testid="cellInnerDiv"]') || video.parentElement;
-    const link = container?.querySelector('a[href*="/status/"], a[href*="/post/"]');
+    const links = [...(container?.querySelectorAll('a[href*="/status/"], a[href*="/post/"]') || [])];
+    // On X the permalink is the timestamp link; other /status/ links may point at quoted posts.
+    const link = links.find((candidate) => candidate.querySelector?.("time")) || links[0];
     if (!link) return location.href;
     try {
       return new URL(link.getAttribute("href"), location.origin).href;
@@ -66,8 +68,31 @@
       .filter((url) => /^https?:/i.test(url || ""));
   }
 
-  function mediaId(url) {
-    return String(url || "").match(/\/(?:amplify_video|ext_tw_video)(?:_thumb)?\/(\d+)\//i)?.[1] || "";
+  function videoContainer(video) {
+    return video.closest("article") || video.closest('[data-testid="cellInnerDiv"]') || null;
+  }
+
+  // Match a visible <video> to the X API record describing the same media.
+  // Never fall back to list position: the record list holds every video seen
+  // since the page loaded, so a positional guess returns an unrelated video.
+  function matchXRecord(video, poster, postUrl, apiRecords) {
+    const posterId = utils.xMediaId(poster);
+    if (posterId) {
+      const byPoster = apiRecords.find((record) => utils.xMediaId(record.poster) === posterId || utils.xMediaId(record.url) === posterId);
+      if (byPoster) return byPoster;
+    }
+
+    const statusId = utils.xStatusId(postUrl);
+    if (!statusId) return null;
+    const inPost = apiRecords
+      .filter((record) => record.statusId === statusId)
+      .sort((a, b) => (a.position || 0) - (b.position || 0));
+    if (inPost.length <= 1) return inPost[0] || null;
+
+    const container = videoContainer(video);
+    const siblings = container ? [...container.querySelectorAll("video")] : [];
+    const position = siblings.indexOf(video);
+    return position >= 0 ? inPost[position] || null : null;
   }
 
   function xMediaRecords() {
@@ -78,6 +103,95 @@
     } catch {
       return [];
     }
+  }
+
+  // Nearest ancestor holding a Threads permalink, i.e. the post (or quoted post)
+  // this video belongs to. The timestamp link is the post's own permalink.
+  function threadsPost(video) {
+    for (let node = video.parentElement; node && node !== document.body; node = node.parentElement) {
+      const links = [...node.querySelectorAll('a[href*="/post/"]')];
+      const link = links.find((candidate) => candidate.querySelector?.("time")) || links[0];
+      if (link) return { container: node, url: new URL(link.getAttribute("href"), location.origin).href };
+    }
+    return { container: null, url: location.href };
+  }
+
+  function jsonScriptRecords(root) {
+    const records = [];
+    for (const script of root.querySelectorAll('script[type="application/json"]')) {
+      const source = script.textContent || "";
+      if (!source.includes("video_versions")) continue;
+      try {
+        records.push(...utils.extractThreadsMediaRecords(JSON.parse(source)));
+      } catch {
+        // Skip a script that is not plain JSON.
+      }
+    }
+    return records;
+  }
+
+  function threadsCapturedRecords() {
+    try {
+      return JSON.parse(document.documentElement.getAttribute("data-glassgrab-threads-media") || "[]");
+    } catch {
+      return [];
+    }
+  }
+
+  async function fetchThreadsPostRecords(postUrl) {
+    try {
+      // Threads embeds the media data only when the request asks for HTML.
+      const response = await fetch(postUrl, {
+        cache: "no-store",
+        credentials: "include",
+        headers: { Accept: "text/html" }
+      });
+      if (!response.ok) return [];
+      return jsonScriptRecords(new DOMParser().parseFromString(await response.text(), "text/html"));
+    } catch {
+      return [];
+    }
+  }
+
+  function scanThreadsVideos(records) {
+    return [...document.querySelectorAll("video")]
+      .filter(isVisible)
+      .map((video, index) => {
+        const post = threadsPost(video);
+        const siblings = post.container
+          ? [...post.container.querySelectorAll("video")].filter((other) => threadsPost(other).url === post.url)
+          : [video];
+        const record = utils.matchThreadsRecord(records, {
+          postCode: utils.threadsPostCode(post.url),
+          duration: video.duration,
+          position: siblings.indexOf(video),
+          videoCount: siblings.length
+        });
+        const sources = [...httpSources(video), record?.url].filter(Boolean);
+        const rect = video.getBoundingClientRect();
+        return {
+          domIndex: index,
+          author: cleanHandle(record?.author || contentHelpers.authorFromThreadsPostUrl(post.url)) || findAuthor(video),
+          postUrl: post.url,
+          poster: contentHelpers.findVideoPoster(video) || record?.poster || "",
+          sources: [...new Set(sources)],
+          hasBlobSource: /^blob:/i.test(video.currentSrc || video.src || ""),
+          needsPageReload: !sources.length,
+          duration: Number.isFinite(video.duration) ? video.duration : (record?.duration || 0),
+          width: video.videoWidth || record?.width || Math.round(rect.width),
+          height: video.videoHeight || record?.height || Math.round(rect.height),
+          mediaType: "mp4"
+        };
+      });
+  }
+
+  async function threadsMedia() {
+    const records = [...jsonScriptRecords(document), ...threadsCapturedRecords()];
+    const items = scanThreadsVideos(records);
+    const missing = [...new Set(items.filter((item) => item.needsPageReload && utils.threadsPostCode(item.postUrl)).map((item) => item.postUrl))];
+    if (!missing.length) return items;
+    const fetched = await Promise.all(missing.map(fetchThreadsPostRecords));
+    return scanThreadsVideos([...records, ...fetched.flat()]);
   }
 
   function pinterestPinId() {
@@ -134,19 +248,37 @@
     }
   }
 
-  function scanVisibleVideos() {
-    const apiRecords = xMediaRecords();
+  const serverRenderedRecords = new Map();
+
+  // Records embedded in X's server-rendered HTML for the current URL (see
+  // GlassGrabUtils.extractXMediaRecordsFromHtml). Cached per URL.
+  async function xServerRenderedRecords() {
+    const url = location.href;
+    if (serverRenderedRecords.has(url)) return serverRenderedRecords.get(url);
+    let records = [];
+    try {
+      const response = await fetch(url, { cache: "no-store", credentials: "include" });
+      if (response.ok) records = utils.extractXMediaRecordsFromHtml(await response.text());
+    } catch {
+      records = [];
+    }
+    serverRenderedRecords.set(url, records);
+    return records;
+  }
+
+  function scanVisibleVideos(extraRecords = []) {
+    const apiRecords = [...xMediaRecords(), ...extraRecords];
     return [...document.querySelectorAll("video")]
       .filter(isVisible)
       .map((video, index) => {
         const poster = contentHelpers.findVideoPoster(video);
-        const posterId = mediaId(poster);
-        const apiRecord = apiRecords.find((record) => posterId && mediaId(record.poster || record.url) === posterId) || apiRecords[index];
+        const postUrl = findPostUrl(video);
+        const apiRecord = matchXRecord(video, poster, postUrl, apiRecords);
         const sources = [...httpSources(video), apiRecord?.url].filter((url) => /^https?:/i.test(url || ""));
         return {
           domIndex: index,
           author: findAuthor(video),
-          postUrl: findPostUrl(video),
+          postUrl,
           poster: poster || apiRecord?.poster || "",
           sources: [...new Set(sources)],
           hasBlobSource: /^blob:/i.test(video.currentSrc || video.src || ""),
@@ -165,7 +297,11 @@
       // Only the structured payload for the Pin ID in the current URL is safe to return.
       return pinterestMediaRecords();
     }
-    return scanVisibleVideos();
+    if (currentSite() === "Threads") return threadsMedia();
+    const items = scanVisibleVideos();
+    if (currentSite() !== "X" || !items.some((item) => item.needsPageReload)) return items;
+    const embedded = await xServerRenderedRecords();
+    return embedded.length ? scanVisibleVideos(embedded) : items;
   }
 
   function currentSite() {

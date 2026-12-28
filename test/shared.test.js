@@ -141,3 +141,107 @@ test("media results default to All and expose GIF and MP4 filters", () => {
   assert.match(script, /mediaFilter: "all"/);
   assert.match(script, /filteredVideoEntries\(\)/);
 });
+
+test("X media records carry their post status ID and media ID helpers agree", () => {
+  const records = utils.extractXMediaRecords({
+    media_key: "7_222",
+    expanded_url: "https://x.com/someone/status/9002/video/1",
+    media_url_https: "https://pbs.twimg.com/ext_tw_video_thumb/222/pu/img/a.jpg",
+    video_info: { variants: [{ content_type: "video/mp4", bitrate: 1, url: "https://video.twimg.com/ext_tw_video/222/pu/vid/avc1/720x1280/a.mp4" }] }
+  });
+  assert.equal(records[0].statusId, "9002");
+  assert.equal(utils.xMediaId(records[0].poster), "222");
+  assert.equal(utils.xMediaId(records[0].url), "222");
+  assert.equal(utils.xMediaId("https://video.twimg.com/tweet_video/AbC_1.mp4"), "AbC_1");
+});
+
+test("extracts X media from server-rendered TanStack stream HTML", () => {
+  const media = {
+    __typename: "ApiMedia",
+    ext_media_availability: { status: "Available" },
+    expanded_url: "https://x.com/someone/status/9002/video/1",
+    id_str: "222",
+    media_url_https: "https://pbs.twimg.com/amplify_video_thumb/222/img/a.jpg",
+    original_info: { height: 480, width: 854 },
+    type: "video",
+    video_info: {
+      duration_millis: 12041,
+      variants: [
+        { content_type: "application/x-mpegURL", url: "https://video.twimg.com/amplify_video/222/pl/a.m3u8" },
+        { content_type: "video/mp4", bitrate: 256000, url: "https://video.twimg.com/amplify_video/222/vid/avc1/480x270/low.mp4" },
+        { content_type: "video/mp4", bitrate: 2176000, url: "https://video.twimg.com/amplify_video/222/vid/avc1/1280x720/high.mp4" }
+      ]
+    }
+  };
+  const payload = JSON.stringify({ tweet: { full_text: 'say "hi" {not json}', media_entities2: [media] } });
+  const html = `<html><script data-tsr-stream-part="">self.$R["tsr"].push(JSON.parse(${JSON.stringify(payload)}))</script></html>`;
+  const records = utils.extractXMediaRecordsFromHtml(html);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].url, "https://video.twimg.com/amplify_video/222/vid/avc1/1280x720/high.mp4");
+  assert.equal(records[0].statusId, "9002");
+  assert.equal(utils.extractXMediaRecordsFromHtml("<html>no media</html>").length, 0);
+});
+
+test("recognises both legacy and api.x.com X API endpoints", () => {
+  assert.ok(utils.isXApiUrl("https://x.com/i/api/graphql/abc/TweetDetail?x=1"));
+  assert.ok(utils.isXApiUrl("https://api.x.com/graphql/j98hnwl/UserOriginalsTimeline"));
+  assert.ok(utils.isXApiUrl("https://api.x.com/1.1/flow/timeline.json"));
+  assert.equal(utils.isXApiUrl("https://pbs.twimg.com/media/a.jpg"), false);
+});
+
+function threadsPayload() {
+  const media = (name, seconds) => ({
+    code: `child-${name}`,
+    video_versions: [{ type: 101, url: `https://instagram.example.fbcdn.net/o1/${name}.mp4?efg=1` }],
+    video_dash_manifest: `<MPD mediaPresentationDuration="PT${seconds}S"></MPD>`,
+    original_width: 1920,
+    original_height: 1080
+  });
+  return {
+    data: {
+      items: [
+        { post: { ...media("single", 59.4), code: "DhXsnlEDxv5", user: { username: "tack.lin" }, carousel_media: null } },
+        {
+          post: {
+            code: "Carousel_1", user: { username: "someone" }, video_versions: null,
+            carousel_media: [media("a", 10), { code: "photo", video_versions: null }, media("b", 20.5)]
+          }
+        }
+      ]
+    }
+  };
+}
+
+test("extracts complete Threads MP4s keyed by the containing post", () => {
+  const records = utils.extractThreadsMediaRecords(threadsPayload());
+  assert.deepEqual(records.map((record) => [record.postCode, record.position, record.author, record.duration]), [
+    ["DhXsnlEDxv5", 0, "tack.lin", 59.4],
+    ["Carousel_1", 0, "someone", 10],
+    ["Carousel_1", 2, "someone", 20.5]
+  ]);
+});
+
+test("matches Threads videos by post and duration without guessing", () => {
+  const records = utils.extractThreadsMediaRecords(threadsPayload());
+  const match = (query) => utils.matchThreadsRecord(records, query)?.mediaKey;
+  assert.equal(match({ postCode: "DhXsnlEDxv5" }), "DhXsnlEDxv5:0");
+  assert.equal(match({ postCode: "Carousel_1", duration: 20.48, position: 0, videoCount: 1 }), "Carousel_1:2");
+  assert.equal(match({ postCode: "Carousel_1", duration: NaN, position: 1, videoCount: 2 }), "Carousel_1:2");
+  assert.equal(match({ postCode: "Carousel_1", duration: NaN, position: 0, videoCount: 1 }), undefined);
+  assert.equal(match({ postCode: "other" }), undefined);
+});
+
+test("never substitutes a captured DASH fragment for an unmatched video", () => {
+  const fragment = "https://instagram.example.fbcdn.net/o1/audio.mp4?efg=1&bytestart=0&byteend=1083";
+  const track = "https://instagram.example.fbcdn.net/o1/audio.mp4?efg=1";
+  const captured = [{ url: fragment, capturedAt: 2 }, { url: track, capturedAt: 1 }];
+  assert.equal(utils.isDownloadableMediaUrl(fragment), false);
+  assert.deepEqual(utils.mergeVideos([{ sources: [], poster: "", author: "x" }], captured), []);
+  assert.equal(utils.mergeVideos([{ sources: [track], author: "x" }], captured)[0].url, track);
+});
+
+test("recognises Threads API endpoints", () => {
+  assert.ok(utils.isThreadsApiUrl("/api/graphql"));
+  assert.ok(utils.isThreadsApiUrl("https://www.threads.com/graphql/query"));
+  assert.equal(utils.isThreadsApiUrl("https://example.com/api/graphql"), false);
+});

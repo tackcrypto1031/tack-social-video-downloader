@@ -4,23 +4,30 @@
 
   const utils = window.GlassGrabUtils;
   const records = new Map();
-  const ATTRIBUTE = "data-glassgrab-x-media";
+  const isThreads = /(?:^|\.)threads\.(?:com|net)$/i.test(location.hostname);
+  const ATTRIBUTE = isThreads ? "data-glassgrab-threads-media" : "data-glassgrab-x-media";
+  const MAX_RECORDS = 300;
+  const extract = isThreads ? utils.extractThreadsMediaRecords : utils.extractXMediaRecords;
+  const isApiUrl = isThreads ? utils.isThreadsApiUrl : utils.isXApiUrl;
 
   function publish(payload) {
     try {
-      for (const record of utils.extractXMediaRecords(payload)) {
+      const found = extract(payload);
+      for (const record of found) {
+        records.delete(record.mediaKey);
         records.set(record.mediaKey, record);
       }
-      if (records.size && document.documentElement) {
+      while (records.size > MAX_RECORDS) records.delete(records.keys().next().value);
+      if (found.length && document.documentElement) {
         document.documentElement.setAttribute(ATTRIBUTE, JSON.stringify([...records.values()]));
       }
     } catch {
-      // X payloads change often. A malformed response must never disturb the page.
+      // Site payloads change often. A malformed response must never disturb the page.
     }
   }
 
   function inspectResponse(response, url) {
-    if (!/\/i\/api\/(?:graphql|2\/timeline)\//i.test(String(url || response?.url || ""))) return;
+    if (!isApiUrl(url || response?.url)) return;
     response.clone().json().then(publish).catch(() => {});
   }
 
@@ -28,7 +35,7 @@
   if (typeof nativeFetch === "function") {
     const wrappedFetch = async function fetch(...args) {
       const response = await nativeFetch.apply(this, args);
-      inspectResponse(response, typeof args[0] === "string" ? args[0] : args[0]?.url);
+      inspectResponse(response, typeof args[0] === "string" ? args[0] : (args[0]?.url || args[0]?.href));
       return response;
     };
     Object.defineProperty(wrappedFetch, "toString", { value: () => nativeFetch.toString() });
@@ -42,7 +49,7 @@
     return nativeOpen.call(this, method, url, ...rest);
   };
   XMLHttpRequest.prototype.send = function(...args) {
-    if (/\/i\/api\/(?:graphql|2\/timeline)\//i.test(this.__glassGrabUrl || "")) {
+    if (isApiUrl(this.__glassGrabUrl)) {
       this.addEventListener("load", () => {
         try {
           if (this.responseType === "json") publish(this.response);
